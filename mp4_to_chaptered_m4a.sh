@@ -5,6 +5,9 @@
 
 set -euo pipefail
 
+# Add PATH for Homebrew (Alfred runs with minimal PATH)
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
 # Color output for better UX
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -12,16 +15,96 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
+# Detect if running interactively (has stdin from terminal)
+INTERACTIVE=false
+if [ -t 0 ]; then
+    INTERACTIVE=true
+fi
+
+# Escape strings for AppleScript (escape backslashes and quotes)
+escape_for_applescript() {
+    local text="$1"
+    # Escape backslashes first, then double quotes
+    echo "$text" | sed 's/\\/\\\\/g' | sed 's/"/\\"/g'
+}
+
+# Universal prompt function that works in both terminal and non-interactive (Alfred) modes
+# Usage: prompt_user <message> <default_value> <type>
+# Types: "text" (returns user input), "confirm" (returns 0 for OK, exits on Cancel)
+prompt_user() {
+    local message="$1"
+    local default="$2"
+    local type="$3"
+
+    if [ "$INTERACTIVE" = true ]; then
+        # Terminal mode: use standard read
+        if [ "$type" = "confirm" ]; then
+            local response
+            echo -n "$message" >&2
+            read response
+            if [[ "$response" =~ ^[Nn] ]]; then
+                error_exit "Aborted by user"
+            fi
+            return 0
+        else
+            # text type
+            local response
+            echo -n "$message" >&2
+            read response
+            if [ -z "$response" ]; then
+                echo "$default"
+            else
+                echo "$response"
+            fi
+        fi
+    else
+        # Non-interactive mode (Alfred): use osascript dialogs
+        local escaped_msg=$(escape_for_applescript "$message")
+        local escaped_default=$(escape_for_applescript "$default")
+
+        if [ "$type" = "confirm" ]; then
+            # Show confirmation dialog
+            if osascript -e "display dialog \"$escaped_msg\" buttons {\"Cancel\", \"OK\"} default button \"OK\"" >/dev/null 2>&1; then
+                return 0
+            else
+                error_exit "Aborted by user"
+            fi
+        else
+            # text type - show input dialog
+            local result
+            result=$(osascript -e "text returned of (display dialog \"$escaped_msg\" default answer \"$escaped_default\")" 2>/dev/null || echo "")
+            if [ -z "$result" ] && [ -z "$default" ]; then
+                error_exit "No input provided"
+            fi
+            echo "${result:-$default}"
+        fi
+    fi
+}
+
 # Temp directory for intermediate files
 TEMP_DIR=$(mktemp -d)
 
 cleanup() {
-    rm -rf "$TEMP_DIR"
+    if [ "$INTERACTIVE" = true ]; then
+        echo -e "\n${BLUE}Cleaning up temporary files...${NC}" >&2
+    fi
+    # Only remove if TEMP_DIR exists and is not empty/root
+    if [ -n "$TEMP_DIR" ] && [ -d "$TEMP_DIR" ] && [ "$TEMP_DIR" != "/" ]; then
+        rm -rf "$TEMP_DIR"
+    fi
 }
-trap cleanup EXIT
+trap cleanup EXIT SIGINT SIGTERM
 
 error_exit() {
-    echo -e "${RED}Error: $1${NC}" >&2
+    local error_msg="$1"
+
+    if [ "$INTERACTIVE" = true ]; then
+        echo -e "${RED}Error: $error_msg${NC}" >&2
+    else
+        # Non-interactive: show macOS alert
+        local escaped_msg=$(escape_for_applescript "$error_msg")
+        osascript -e "display alert \"Error\" message \"$escaped_msg\" as critical" >/dev/null 2>&1
+    fi
     exit 1
 }
 
@@ -98,12 +181,10 @@ discover_files() {
 
 # 4. Chapter Title Prefix Stripping
 get_prefix_pattern() {
-    echo "" >&2
-    echo -n "Strip a prefix from chapter titles? Give an example (e.g., \"Session 1 - \") [Enter to skip]: " >&2
-    read example_prefix
+    local example_prefix
+    example_prefix=$(prompt_user "Strip a prefix from chapter titles? Give an example (e.g., \"Session 1 - \") or leave blank to skip:" "" "text")
 
     if [ -z "$example_prefix" ]; then
-        echo "" >&2
         return
     fi
 
@@ -118,25 +199,42 @@ preview_chapter_titles() {
     local file_list="$1"
     local pattern="$2"
 
-    info "\nChapter title preview:"
-    local i=1
-    while IFS= read -r file; do
-        local basename=$(basename "$file" .mp4)
-        local title="$basename"
+    if [ "$INTERACTIVE" = true ]; then
+        # Terminal mode: build with \n and use echo -e
+        local preview_text="Chapter title preview:\n\n"
+        local i=1
+        while IFS= read -r file; do
+            local basename=$(basename "$file" .mp4)
+            local title="$basename"
 
-        if [ -n "$pattern" ]; then
-            title=$(echo "$basename" | sed -E "s/$pattern//" | sed -E 's/^[[:space:]]+//')
-        fi
+            if [ -n "$pattern" ]; then
+                title=$(echo "$basename" | sed -E "s/$pattern//" | sed -E 's/^[[:space:]]+//')
+            fi
 
-        echo "  Chapter $i: \"$title\"" >&2
-        ((i++))
-    done < "$file_list"
-    echo "" >&2
+            preview_text+="Chapter $i: \"$title\"\n"
+            ((i++))
+        done < "$file_list"
 
-    echo -n "Proceed with these titles? [Y/n]: " >&2
-    read confirm
-    if [[ "$confirm" =~ ^[Nn] ]]; then
-        error_exit "Aborted by user"
+        echo -e "\n$preview_text" >&2
+        prompt_user "Proceed with these titles? [Y/n]: " "" "confirm"
+    else
+        # Non-interactive mode: build with actual newlines for osascript
+        local preview_text="Chapter title preview:"$'\n'$'\n'
+        local i=1
+        while IFS= read -r file; do
+            local basename=$(basename "$file" .mp4)
+            local title="$basename"
+
+            if [ -n "$pattern" ]; then
+                title=$(echo "$basename" | sed -E "s/$pattern//" | sed -E 's/^[[:space:]]+//')
+            fi
+
+            preview_text+="Chapter $i: \"$title\""$'\n'
+            ((i++))
+        done < "$file_list"
+
+        preview_text+=$'\n'"Proceed with these titles?"
+        prompt_user "$preview_text" "" "confirm"
     fi
 }
 
@@ -270,14 +368,15 @@ concatenate_audio() {
 # 8. Media Tag Prompts
 get_metadata_tags() {
     local output_file="$1"
-    info "Media tags (press Enter to skip):"
+
+    if [ "$INTERACTIVE" = true ]; then
+        info "Media tags (press Enter to skip):"
+    fi
+
     local artist
     local album
-    echo -n "  Artist: " >&2
-    read artist
-    echo -n "  Album: " >&2
-    read album
-    echo "" >&2
+    artist=$(prompt_user "Artist (optional):" "" "text")
+    album=$(prompt_user "Album (optional):" "" "text")
 
     echo "$artist" > "$output_file"
     echo "$album" >> "$output_file"
@@ -298,8 +397,7 @@ get_output_path() {
     local default_path="$folder/$default_name"
 
     local output_path
-    echo -n "Output file path [default: $default_path]: " >&2
-    read output_path
+    output_path=$(prompt_user "Output file path:" "$default_path" "text")
 
     if [ -z "$output_path" ]; then
         output_path="$default_path"
@@ -307,16 +405,15 @@ get_output_path() {
 
     # Check if file exists
     while [ -f "$output_path" ]; do
-        local overwrite
-        echo -n "File exists. Overwrite? [y/N]: " >&2
-        read overwrite
-        if [[ "$overwrite" =~ ^[Yy] ]]; then
+        # File exists, ask to overwrite
+        if prompt_user "File exists: $(basename "$output_path")\n\nOverwrite?" "" "confirm" 2>/dev/null; then
             break
-        fi
-        echo -n "Enter new output path: " >&2
-        read output_path
-        if [ -z "$output_path" ]; then
-            error_exit "No output path provided"
+        else
+            # User declined overwrite, ask for new path
+            output_path=$(prompt_user "Enter new output path:" "" "text")
+            if [ -z "$output_path" ]; then
+                error_exit "No output path provided"
+            fi
         fi
     done
 
@@ -377,6 +474,11 @@ main() {
     get_output_path "$folder" "$album" "$output_path_file"
     local output_path=$(cat "$output_path_file")
 
+    # Show processing notification (non-interactive only)
+    if [ "$INTERACTIVE" = false ]; then
+        osascript -e 'display notification "Converting MP4s to chaptered M4A..." with title "Processing Started"' >/dev/null 2>&1 &
+    fi
+
     # Now process files without interruption
     local extracted_list=$(extract_audio "$file_list")
 
@@ -389,6 +491,12 @@ main() {
     local combined_audio=$(concatenate_audio "$extracted_list")
 
     assemble_final "$combined_audio" "$metadata_file" "$output_path" "$artist" "$album"
+
+    # Show completion notification (non-interactive only)
+    if [ "$INTERACTIVE" = false ]; then
+        local filename=$(basename "$output_path")
+        osascript -e "display notification \"File saved: $filename\" with title \"Conversion Complete\"" >/dev/null 2>&1
+    fi
 }
 
 main "$@"
