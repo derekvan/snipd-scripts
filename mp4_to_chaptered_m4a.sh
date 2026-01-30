@@ -325,8 +325,19 @@ discover_files() {
 
 # 4. Chapter Title Prefix Stripping
 get_prefix_pattern() {
+    local file_list="$1"
+    local first_file first_basename prompt_text
+
+    # Extract first filename (sans extension) to show as context
+    first_file=$(head -n 1 "$file_list")
+    first_basename=$(basename "$first_file")
+    first_basename="${first_basename%.*}"  # Remove extension
+
+    # Build prompt with first filename shown
+    prompt_text="First file: \"$first_basename\"\nStrip a prefix from chapter titles? Give an example (e.g., \"Session 1 - \") or leave blank to skip:"
+
     local example_prefix
-    example_prefix=$(prompt_user "Strip a prefix from chapter titles? Give an example (e.g., \"Session 1 - \") or leave blank to skip:" "" "text")
+    example_prefix=$(prompt_user "$prompt_text" "" "text")
 
     if [ -z "$example_prefix" ]; then
         return
@@ -624,7 +635,7 @@ main() {
     validate_input "$@"
     local file_list=$(discover_files "$FOLDER")
 
-    local prefix_pattern=$(get_prefix_pattern)
+    local prefix_pattern=$(get_prefix_pattern "$file_list")
     preview_chapter_titles "$file_list" "$prefix_pattern"
 
     # Get all user input upfront before processing
