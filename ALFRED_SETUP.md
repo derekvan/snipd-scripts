@@ -27,8 +27,8 @@ The script now detects whether it's running in a terminal or non-interactively (
 - Go to **Workflows** tab
 - Click `+` button (bottom left)
 - Select **Blank Workflow**
-- Name it "MP4 to Chaptered M4A"
-- Add description: "Convert MP4 videos to single chaptered M4A audio file"
+- Name it "Media to Chaptered M4A"
+- Add description: "Convert media files (MP4, MP3, M4A) to single chaptered M4A audio file"
 
 ### 3. Add Universal Action Trigger
 - Right-click in workflow canvas → **Inputs** → **Universal Action**
@@ -60,23 +60,24 @@ The script now detects whether it's running in a terminal or non-interactively (
 ### Terminal Test (behavior unchanged)
 ```bash
 cd "/Users/derekvan/Code/snipd scripts"
-./mp4_to_chaptered_m4a.sh "/path/to/folder/with/mp4s"
+./mp4_to_chaptered_m4a.sh "/path/to/folder/with/media"
 ```
 Should show terminal prompts exactly as before.
 
 ### Non-Interactive Test (simulates Alfred)
 ```bash
 cd "/Users/derekvan/Code/snipd scripts"
-echo "" | ./mp4_to_chaptered_m4a.sh "/path/to/folder/with/mp4s"
+echo "" | ./mp4_to_chaptered_m4a.sh "/path/to/folder/with/media"
 ```
 Should show macOS dialogs instead of terminal prompts.
 
 ### Alfred Test
-1. Navigate to a folder containing MP4 files in Finder
+1. Navigate to a folder containing media files in Finder
 2. Select the folder
 3. Press `⌘⌥\` (or your configured Alfred shortcut)
-4. Type "MP4" to filter, select "MP4 to Chaptered M4A"
+4. Type "Media" or "M4A" to filter, select "Media to Chaptered M4A"
 5. Should see dialogs for:
+   - File type selection (if multiple types present)
    - Prefix pattern
    - Chapter preview confirmation
    - Artist
@@ -87,14 +88,15 @@ Should show macOS dialogs instead of terminal prompts.
 
 ## Dialog Flow in Alfred Mode
 
-1. **Prefix Pattern**: "Strip a prefix from chapter titles? Give an example (e.g., "Session 1 - ") or leave blank to skip:"
-2. **Chapter Preview**: Shows all chapter titles with "Proceed with these titles?"
-3. **Artist**: "Artist (optional):" (can leave blank)
-4. **Album**: "Album (optional):" (can leave blank)
-5. **Output Path**: "Output file path:" (defaults to album name or "combined_output.m4a")
-6. **If file exists**: "File exists: filename.m4a\n\nOverwrite?" (OK/Cancel)
-7. **Processing notification**: "Converting MP4s to chaptered M4A..."
-8. **Completion notification**: "File saved: filename.m4a"
+1. **File Type Selection** (if multiple types present): "Multiple file types found. Which would you like to process?" with options like "MP4 only", "MP3 only", "All files"
+2. **Prefix Pattern**: "Strip a prefix from chapter titles? Give an example (e.g., "Session 1 - ") or leave blank to skip:"
+3. **Chapter Preview**: Shows all chapter titles with "Proceed with these titles?"
+4. **Artist**: "Artist (optional):" (can leave blank)
+5. **Album**: "Album (optional):" (can leave blank)
+6. **Output Path**: "Output file path:" (defaults to album name or "combined_output.m4a")
+7. **If file exists**: "File exists: filename.m4a\n\nOverwrite?" (OK/Cancel)
+8. **Processing notification**: "Converting files to chaptered M4A..."
+9. **Completion notification**: "File saved: filename.m4a"
 
 ## Troubleshooting
 

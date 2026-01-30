@@ -1,12 +1,16 @@
 #!/bin/bash
 
 # mp4_to_chaptered_m4a.sh
-# Converts a folder of MP4 videos to a single chaptered M4A audio file
+# Converts a folder of media files (MP4, MP3, M4A) to a single chaptered M4A audio file
 
 set -euo pipefail
 
 # Add PATH for Homebrew (Alfred runs with minimal PATH)
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+# Global variables
+declare -a SELECTED_EXTENSIONS
+FOLDER=""
 
 # Color output for better UX
 RED='\033[0;31m'
@@ -28,9 +32,16 @@ escape_for_applescript() {
     echo "$text" | sed 's/\\/\\\\/g' | sed 's/"/\\"/g'
 }
 
+# Strip any media extension (.mp4, .mp3, .m4a) from filename
+strip_media_extension() {
+    local filename="$1"
+    echo "${filename%.*}"
+}
+
 # Universal prompt function that works in both terminal and non-interactive (Alfred) modes
 # Usage: prompt_user <message> <default_value> <type>
-# Types: "text" (returns user input), "confirm" (returns 0 for OK, exits on Cancel)
+# Types: "text" (returns user input), "confirm" (returns 0 for OK, exits on Cancel),
+#        "choice" (returns selected number, default contains pipe-delimited options)
 prompt_user() {
     local message="$1"
     local default="$2"
@@ -46,6 +57,23 @@ prompt_user() {
                 error_exit "Aborted by user"
             fi
             return 0
+        elif [ "$type" = "choice" ]; then
+            # Present numbered options
+            echo "$message" >&2
+            IFS='|' read -ra options <<< "$default"
+            local i=1
+            for option in "${options[@]}"; do
+                echo "  [$i] $option" >&2
+                ((i++))
+            done
+            echo -n "Select option [1-${#options[@]}] (default 1): " >&2
+            local response
+            read response
+            if [ -z "$response" ]; then
+                echo "1"
+            else
+                echo "$response"
+            fi
         else
             # text type
             local response
@@ -69,13 +97,36 @@ prompt_user() {
             else
                 error_exit "Aborted by user"
             fi
+        elif [ "$type" = "choice" ]; then
+            # Show choice list
+            IFS='|' read -ra options <<< "$default"
+            local applescript_list=""
+            for option in "${options[@]}"; do
+                if [ -n "$applescript_list" ]; then
+                    applescript_list+=", "
+                fi
+                local escaped_option=$(escape_for_applescript "$option")
+                applescript_list+="\"$escaped_option\""
+            done
+            local selected
+            selected=$(osascript -e "item 1 of (choose from list {$applescript_list} with prompt \"$escaped_msg\" default items {\"${options[0]}\"} without multiple selections allowed)" 2>/dev/null || echo "")
+            if [ -z "$selected" ] || [ "$selected" = "false" ]; then
+                error_exit "No selection made"
+            fi
+            # Find index of selected option
+            local index=1
+            for option in "${options[@]}"; do
+                if [ "$option" = "$selected" ]; then
+                    echo "$index"
+                    return
+                fi
+                ((index++))
+            done
+            echo "1"
         else
             # text type - show input dialog
             local result
             result=$(osascript -e "text returned of (display dialog \"$escaped_msg\" default answer \"$escaped_default\")" 2>/dev/null || echo "")
-            if [ -z "$result" ] && [ -z "$default" ]; then
-                error_exit "No input provided"
-            fi
             echo "${result:-$default}"
         fi
     fi
@@ -130,24 +181,95 @@ check_dependencies() {
     fi
 }
 
-# 2. Input Validation
+# 2a. File Type Detection
+# Sets global SELECTED_EXTENSIONS array
+detect_file_types() {
+    local folder="$1"
+
+    # Count each file type (case-insensitive)
+    local mp4_count=$(find "$folder" -maxdepth 1 -type f -iname "*.mp4" | wc -l | tr -d ' ')
+    local mp3_count=$(find "$folder" -maxdepth 1 -type f -iname "*.mp3" | wc -l | tr -d ' ')
+    local m4a_count=$(find "$folder" -maxdepth 1 -type f -iname "*.m4a" | wc -l | tr -d ' ')
+
+    local total=$((mp4_count + mp3_count + m4a_count))
+
+    if [ "$total" -eq 0 ]; then
+        error_exit "No supported media files (MP4, MP3, M4A) found in: $folder"
+    fi
+
+    # Count how many types are present
+    local types_present=0
+    [ "$mp4_count" -gt 0 ] && ((types_present++))
+    [ "$mp3_count" -gt 0 ] && ((types_present++))
+    [ "$m4a_count" -gt 0 ] && ((types_present++))
+
+    # If only one type, auto-select it
+    if [ "$types_present" -eq 1 ]; then
+        if [ "$mp4_count" -gt 0 ]; then
+            SELECTED_EXTENSIONS=("mp4")
+            info "Found $mp4_count MP4 file(s)"
+        elif [ "$mp3_count" -gt 0 ]; then
+            SELECTED_EXTENSIONS=("mp3")
+            info "Found $mp3_count MP3 file(s)"
+        else
+            SELECTED_EXTENSIONS=("m4a")
+            info "Found $m4a_count M4A file(s)"
+        fi
+    else
+        # Multiple types found - prompt user
+        local options=""
+        local option_map=()
+
+        if [ "$mp4_count" -gt 0 ]; then
+            options+="MP4 only ($mp4_count files)|"
+            option_map+=("mp4")
+        fi
+        if [ "$mp3_count" -gt 0 ]; then
+            options+="MP3 only ($mp3_count files)|"
+            option_map+=("mp3")
+        fi
+        if [ "$m4a_count" -gt 0 ]; then
+            options+="M4A only ($m4a_count files)|"
+            option_map+=("m4a")
+        fi
+        options+="All files ($total files)"
+        option_map+=("all")
+
+        # Remove trailing pipe
+        options="${options%|}"
+
+        local selection
+        selection=$(prompt_user "Multiple file types found. Which would you like to process?" "$options" "choice")
+
+        # Map selection to extensions
+        local selected_idx=$((selection - 1))
+        local selected_type="${option_map[$selected_idx]}"
+
+        if [ "$selected_type" = "all" ]; then
+            SELECTED_EXTENSIONS=()
+            [ "$mp4_count" -gt 0 ] && SELECTED_EXTENSIONS+=("mp4")
+            [ "$mp3_count" -gt 0 ] && SELECTED_EXTENSIONS+=("mp3")
+            [ "$m4a_count" -gt 0 ] && SELECTED_EXTENSIONS+=("m4a")
+        else
+            SELECTED_EXTENSIONS=("$selected_type")
+        fi
+    fi
+}
+
+# 2b. Input Validation
+# Sets global FOLDER variable
 validate_input() {
     if [ $# -eq 0 ]; then
         error_exit "Usage: $0 <folder_path>\nDrag and drop a folder onto this script or provide path as argument."
     fi
 
-    local folder="$1"
-    if [ ! -d "$folder" ]; then
-        error_exit "Folder not found: $folder"
+    FOLDER="$1"
+    if [ ! -d "$FOLDER" ]; then
+        error_exit "Folder not found: $FOLDER"
     fi
 
-    # Count MP4 files (case-insensitive)
-    local mp4_count=$(find "$folder" -maxdepth 1 -type f \( -iname "*.mp4" \) | wc -l | tr -d ' ')
-    if [ "$mp4_count" -eq 0 ]; then
-        error_exit "No MP4 files found in: $folder"
-    fi
-
-    echo "$folder"
+    # Detect and select file types (sets SELECTED_EXTENSIONS global)
+    detect_file_types "$FOLDER"
 }
 
 # 3. File Discovery & Sorting
@@ -155,8 +277,21 @@ discover_files() {
     local folder="$1"
     local file_list="$TEMP_DIR/file_list.txt"
 
-    # Find MP4 files, sort naturally by number (handles "Session 1" before "Session 10")
-    find "$folder" -maxdepth 1 -type f \( -iname "*.mp4" \) -print0 | \
+    # Build find predicates dynamically from SELECTED_EXTENSIONS
+    if [ "${#SELECTED_EXTENSIONS[@]}" -eq 0 ]; then
+        error_exit "No file types selected"
+    fi
+
+    local find_predicates=""
+    for ext in "${SELECTED_EXTENSIONS[@]}"; do
+        if [ -n "$find_predicates" ]; then
+            find_predicates+=" -o "
+        fi
+        find_predicates+="-iname \"*.$ext\""
+    done
+
+    # Find files, sort naturally by number (handles "Session 1" before "Session 10")
+    eval "find \"$folder\" -maxdepth 1 -type f \\( $find_predicates \\) -print0" | \
         perl -0 -e '
             @files = <STDIN>;
             print sort {
@@ -168,7 +303,16 @@ discover_files() {
         tr '\0' '\n' > "$file_list"
 
     local count=$(wc -l < "$file_list" | tr -d ' ')
-    info "\nFound $count MP4 file(s):"
+
+    # Build file type description
+    local type_desc=""
+    if [ "${#SELECTED_EXTENSIONS[@]}" -eq 1 ]; then
+        type_desc=$(echo "${SELECTED_EXTENSIONS[0]}" | tr '[:lower:]' '[:upper:]')
+    else
+        type_desc="media"
+    fi
+
+    info "\nFound $count $type_desc file(s):"
     local i=1
     while IFS= read -r file; do
         echo "  [$i] $(basename "$file")" >&2
@@ -204,7 +348,7 @@ preview_chapter_titles() {
         local preview_text="Chapter title preview:\n\n"
         local i=1
         while IFS= read -r file; do
-            local basename=$(basename "$file" .mp4)
+            local basename=$(strip_media_extension "$(basename "$file")")
             local title="$basename"
 
             if [ -n "$pattern" ]; then
@@ -222,7 +366,7 @@ preview_chapter_titles() {
         local preview_text="Chapter title preview:"$'\n'$'\n'
         local i=1
         while IFS= read -r file; do
-            local basename=$(basename "$file" .mp4)
+            local basename=$(strip_media_extension "$(basename "$file")")
             local title="$basename"
 
             if [ -n "$pattern" ]; then
@@ -251,33 +395,52 @@ extract_audio() {
     local audio_dir="$TEMP_DIR/audio"
     mkdir -p "$audio_dir"
 
-    info "\nExtracting audio from MP4 files..."
+    info "\nProcessing input files..."
 
     local total=$(wc -l < "$file_list" | tr -d ' ')
     local current=1
     local extracted_list="$TEMP_DIR/extracted_list.txt"
     > "$extracted_list"
 
-    while IFS= read -r mp4_file; do
-        local basename=$(basename "$mp4_file" .mp4)
+    while IFS= read -r input_file; do
         local output_file="$audio_dir/${current}_audio.m4a"
 
+        # Detect file extension
+        local ext="${input_file##*.}"
+        ext=$(echo "$ext" | tr '[:upper:]' '[:lower:]') # Convert to lowercase
+
         # Detect audio codec
-        local codec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 "$mp4_file" 2>/dev/null || echo "")
+        local codec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 "$input_file" 2>/dev/null || echo "")
 
         if [ -z "$codec" ]; then
-            warning "  [$current/$total] Skipping (no audio): $(basename "$mp4_file")"
+            warning "  [$current/$total] Skipping (no audio): $(basename "$input_file")"
             ((current++))
             continue
         fi
 
-        # Extract or copy audio
-        if [ "$codec" = "aac" ]; then
-            echo -n "  [$current/$total] Extracting: $(basename "$mp4_file") (aac, copy)... " >&2
-            ffmpeg -nostdin -i "$mp4_file" -vn -c:a copy "$output_file" -y -loglevel error
-        else
-            echo -n "  [$current/$total] Extracting: $(basename "$mp4_file") ($codec, re-encode)... " >&2
-            ffmpeg -nostdin -i "$mp4_file" -vn -c:a aac -b:a 192k "$output_file" -y -loglevel error
+        # Process based on file type
+        if [ "$ext" = "mp4" ]; then
+            # MP4: Strip video, copy or re-encode audio
+            if [ "$codec" = "aac" ]; then
+                echo -n "  [$current/$total] Processing: $(basename "$input_file") (mp4/aac, copy)... " >&2
+                ffmpeg -nostdin -i "$input_file" -vn -c:a copy "$output_file" -y -loglevel error
+            else
+                echo -n "  [$current/$total] Processing: $(basename "$input_file") (mp4/$codec, re-encode)... " >&2
+                ffmpeg -nostdin -i "$input_file" -vn -c:a aac -b:a 192k "$output_file" -y -loglevel error
+            fi
+        elif [ "$ext" = "m4a" ]; then
+            # M4A: Copy if AAC, re-encode if not
+            if [ "$codec" = "aac" ]; then
+                echo -n "  [$current/$total] Processing: $(basename "$input_file") (m4a/aac, copy)... " >&2
+                ffmpeg -nostdin -i "$input_file" -c:a copy "$output_file" -y -loglevel error
+            else
+                echo -n "  [$current/$total] Processing: $(basename "$input_file") (m4a/$codec, re-encode)... " >&2
+                ffmpeg -nostdin -i "$input_file" -c:a aac -b:a 192k "$output_file" -y -loglevel error
+            fi
+        elif [ "$ext" = "mp3" ]; then
+            # MP3: Always re-encode to AAC for M4A container compatibility
+            echo -n "  [$current/$total] Processing: $(basename "$input_file") (mp3, re-encode)... " >&2
+            ffmpeg -nostdin -i "$input_file" -c:a aac -b:a 192k "$output_file" -y -loglevel error
         fi
 
         echo "$output_file" >> "$extracted_list"
@@ -311,7 +474,7 @@ generate_chapters() {
         local end_ms=$((cumulative_ms + duration_ms))
 
         # Generate chapter title
-        local basename=$(basename "$original_file" .mp4)
+        local basename=$(strip_media_extension "$(basename "$original_file")")
         local title="$basename"
         if [ -n "$pattern" ]; then
             title=$(echo "$basename" | sed -E "s/$pattern//" | sed -E 's/^[[:space:]]+//')
@@ -458,8 +621,8 @@ assemble_final() {
 main() {
     check_dependencies
 
-    local folder=$(validate_input "$@")
-    local file_list=$(discover_files "$folder")
+    validate_input "$@"
+    local file_list=$(discover_files "$FOLDER")
 
     local prefix_pattern=$(get_prefix_pattern)
     preview_chapter_titles "$file_list" "$prefix_pattern"
@@ -471,12 +634,12 @@ main() {
     local album=$(sed -n '2p' "$tags_file")
 
     local output_path_file="$TEMP_DIR/output_path.txt"
-    get_output_path "$folder" "$album" "$output_path_file"
+    get_output_path "$FOLDER" "$album" "$output_path_file"
     local output_path=$(cat "$output_path_file")
 
     # Show processing notification (non-interactive only)
     if [ "$INTERACTIVE" = false ]; then
-        osascript -e 'display notification "Converting MP4s to chaptered M4A..." with title "Processing Started"' >/dev/null 2>&1 &
+        osascript -e 'display notification "Converting files to chaptered M4A..." with title "Processing Started"' >/dev/null 2>&1 &
     fi
 
     # Now process files without interruption
